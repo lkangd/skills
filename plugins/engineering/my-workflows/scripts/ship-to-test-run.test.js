@@ -2,6 +2,8 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const {
+  readMarsPipeline,
+  observeMarsPipeline,
   mergeExpectedMr,
   applyMergedMrInfo,
   captureDeploymentBaseline,
@@ -562,6 +564,7 @@ function deployState() {
 
 function deployDeps(overrides) {
   return {
+    pipelineFn: () => ({ id: "previous", stages: [] }),
     sleepFn: async () => {},
     nowFn: () => "2026-08-24T03:04:00.000Z",
     baselineFn: async () => ({
@@ -573,6 +576,93 @@ function deployDeps(overrides) {
 }
 
 const acceptedTrigger = { accepted: true, possiblyAccepted: false, unsupported: false, out: { res: { status: 0 }, reason: "" } };
+test("queries stages only for the exact branch, application and environment", () => {
+  const calls = [];
+  const target = { env_code: "yktest" };
+  const item = { app_branch_id: 1, full_branch_name: "f-topic", env_code: "yktest" };
+  const query = args => {
+    calls.push(args);
+    const data = calls.length === 1 ? { items: [{ ...item, app_branch_id: 2 }, item] } :
+      { pipeline_id: "000123", state: "FAILURE", stages: [{ stage_id: "001", name: "分支合并", state: "FAILURE" }] };
+    return { ok: true, json: { structuredContent: data } };
+  };
+  const snapshot = readMarsPipeline(deployState(), target, query);
+  assert.equal(snapshot.id, "000123");
+  assert.deepEqual(calls[1], ["mars-branch-query-pipeline-stages", "--app_branch_id", "1", "--env_code", "yktest"]);
+  for (const items of [[], [item, item], [{ ...item, full_branch_name: "f-topic-2" }]]) {
+    assert.ok(readMarsPipeline(deployState(), target, () => ({ ok: true, json: { structuredContent: { items } } })).error);
+  }
+});
+
+test("waits past an old failed pipeline and a landed SHA, then reports the current failed stage on resume", async () => {
+  const target = { env_code: "yktest" };
+  const state = deployState();
+  const env = deployEnv();
+  const failed = { id: "old", state: "FAILURE", stages: [{ name: "分支合并", state: "FAILURE", stage_id: "001" }], message: "分支冲突" };
+  const current = { ...failed, id: "new" };
+  const snapshots = [failed, failed, { id: "new", state: "RUNNING", stages: [] }, current, current];
+  let triggers = 0;
+  const deps = deployDeps({
+    pipelineFn: () => snapshots.shift(),
+    triggerFn: () => { triggers++; return acceptedTrigger; },
+    pollFn: (rec, options) => pollDeploymentVerification(rec, {
+      ...options, maxTries: 4, sleepFn: async () => {}, checkFn: async () => ({ on: true }),
+    }),
+  });
+  const record = await triggerAndVerify(env, state, target, "test", null, deps);
+  assert.equal(record.status, "pipeline_failed");
+  assert.match(record.reason, /new.*分支合并.*001.*分支冲突/);
+  await triggerAndVerify(env, state, target, "test", record, deps);
+  assert.equal(triggers, 1);
+  assert.equal(snapshots.length, 0);
+});
+
+test("requires a matching successful pipeline and content, and refuses a replacement pipeline", async () => {
+  const record = deploymentRecord({ project: repository("project", "target") });
+  record.previous_pipeline_id = "old";
+  const success = { id: "new", state: "SUCCESS", stages: [] };
+  const present = [false, true];
+  const result = await pollDeploymentVerification(record, {
+    maxTries: 2, sleepFn: async () => {}, checkFn: async () => ({ on: present.shift() }),
+    checkMars: () => observeMarsPipeline(record, success),
+  });
+  assert.equal(result.verified, true);
+  assert.equal(present.length, 0);
+  assert.match(observeMarsPipeline(record, { ...success, id: "other" }).error, /切换/);
+  assert.ok(observeMarsPipeline({}, success).pending);
+});
+
+test("uses the receipt ID and waits for a timestamped pipeline on legacy checkpoints", () => {
+  const snapshot = { id: "new", state: "SUCCESS", stages: [{ start_time: 100 }] };
+  const pinned = { previous_pipeline_id: "old", trigger_pipeline_id: "receipt" };
+  assert.ok(observeMarsPipeline(pinned, snapshot).error);
+  assert.ok(observeMarsPipeline(pinned, { ...snapshot, id: "old" }).pending);
+  assert.ok(observeMarsPipeline(pinned, { ...snapshot, id: "receipt" }).success);
+  const legacy = { trigger_started_at: new Date(101000).toISOString() };
+  assert.ok(observeMarsPipeline(legacy, snapshot).pending);
+  assert.ok(observeMarsPipeline(legacy, { ...snapshot, stages: [{ start_time: 102 }] }).success);
+});
+
+test("checks Mars for an unmapped environment and resumes a query failure without firing again", async () => {
+  const target = { env_code: "another-test" };
+  const state = deployState();
+  const env = deployEnv();
+  const snapshots = [{ id: "old" }, { error: "permission denied" }, { id: "new", state: "SUCCESS", stages: [] }];
+  let triggers = 0;
+  const deps = deployDeps({
+    pipelineFn: () => snapshots.shift(),
+    triggerFn: () => { triggers++; return acceptedTrigger; },
+    baselineFn: () => assert.fail("unmapped target has no GitLab baseline"),
+  });
+  const record = await triggerAndVerify(env, state, target, null, null, deps);
+  assert.equal(record.status, "verifying");
+  assert.match(record.reason, /permission denied/);
+  await triggerAndVerify(env, state, target, null, record, deps);
+  assert.equal(record.status, "unverifiable");
+  assert.equal(triggers, 1);
+  assert.equal(snapshots.length, 0);
+});
+
 const staleObserved = [{ deploy_commit: "ca79fb16", temp_branch: "t", source_sha: "5025fb49" }];
 
 test("retriggers after a proven stale deployment and stops once verified", async () => {

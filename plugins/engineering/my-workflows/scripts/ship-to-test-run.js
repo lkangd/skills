@@ -1176,6 +1176,57 @@ async function captureDeploymentBaseline(state, envBranch, checkFn = checkReposi
   return { repositories, all_present: Object.values(repositories).every((repo) => repo.target_present_before) };
 }
 
+// 普通分支的阶段接口返回该环境的最新流水线。每次先从分支状态精确定位同一目标。
+function readMarsPipeline(state, target, query = yunkeQuery) {
+  const branch = query(["mars-branch-query-branch-status", "--branch_name", state.f_branch]);
+  if (!branch.ok || branch.json?.isError) return { error: branch.reason || branch.text || "Mars 分支查询失败" };
+  const items = branch.json?.structuredContent?.items;
+  const matches = Array.isArray(items) ? items.filter(item => item.full_branch_name === state.f_branch &&
+    String(item.app_branch_id) === String(state.app_branch_id) && item.env_code === target.env_code) : [];
+  if (matches.length !== 1) return { error: `Mars 分支状态中匹配到 ${matches.length} 个接测目标` };
+  const [item] = matches;
+  if (item.pipeline_status === "未运行") return { id: null, state: item.pipeline_status, stages: [] };
+  const stages = query(["mars-branch-query-pipeline-stages", "--app_branch_id", String(item.app_branch_id),
+    "--env_code", item.env_code]);
+  if (!stages.ok || stages.json?.isError) return { error: stages.reason || stages.text || "Mars 阶段查询失败" };
+  const data = stages.json?.structuredContent;
+  if (!data || (data.stages != null && !Array.isArray(data.stages)) || (!data.pipeline_id && !data.retryable)) {
+    return { error: data?.err_message || "Mars 未返回可识别的流水线快照" };
+  }
+  return {
+    id: data.pipeline_id || null, state: data.state, branch_status: item.pipeline_status,
+    message: data.err_message || "",
+    stages: (data.stages || []).map(({ stage_id, name, state, start_time }) => ({ stage_id, name, state, start_time })),
+  };
+}
+
+function observeMarsPipeline(record, snapshot) {
+  if (snapshot.error) return { error: `查询 Mars 流水线失败：${snapshot.error}` };
+  if (!snapshot.id) return { pending: true };
+  if (record.trigger_pipeline_id && snapshot.id !== record.trigger_pipeline_id) {
+    if (snapshot.id === record.previous_pipeline_id) return { pending: true };
+    return { error: `Mars 最新流水线 ${snapshot.id} 与触发返回的 ${record.trigger_pipeline_id} 不一致` };
+  }
+  if (snapshot.id === record.previous_pipeline_id) return { pending: true };
+  if (!record.trigger_pipeline_id && !record.mars_pipeline && record.previous_pipeline_id === undefined) {
+    // 旧断点没有流水线基线，只采信所有已开始阶段都在触发之后的快照。
+    const starts = snapshot.stages.map(stage => Number(stage.start_time)).filter(time => time > 0);
+    const triggered = Math.floor(Date.parse(record.trigger_started_at) / 1000);
+    if (!starts.length || !Number.isFinite(triggered) || Math.min(...starts) < triggered) return { pending: true };
+  }
+  if (record.mars_pipeline && record.mars_pipeline.id !== snapshot.id) {
+    return { error: `Mars 最新流水线已切换至 ${snapshot.id}，请核实本轮流水线 ${record.mars_pipeline.id}` };
+  }
+  record.mars_pipeline = snapshot;
+  const failed = value => /^(FAIL(?:ED|URE)?|ERROR|CANCEL(?:L?ED)?|ABORTED|TIMEOUT|发布失败)$/i.test(value);
+  const failures = snapshot.stages.filter(stage => failed(stage.state));
+  if (failed(snapshot.state) || failures.length) {
+    return { failed: true, error: `Mars 流水线 ${snapshot.id} ${snapshot.state || ""}，` +
+      `${failures.map(stage => `${stage.name} (${stage.state}, stage_id=${stage.stage_id})`).join(", ")} ${snapshot.message}`.trim() };
+  }
+  return { success: snapshot.state === "SUCCESS" };
+}
+
 async function pollDeploymentVerification(record, options = {}) {
   const checkFn = options.checkFn || checkRepositoryDeployment;
   const sleepFn = options.sleepFn || sleep;
@@ -1186,6 +1237,27 @@ async function pollDeploymentVerification(record, options = {}) {
   const repositories = Object.values(record.repositories || {});
 
   for (let attempt = 1; attempt <= maxTries; attempt++) {
+    const previousPipeline = record.mars_pipeline;
+    const mars = options.checkMars ? options.checkMars() : { success: true };
+    if (record.mars_pipeline && (previousPipeline?.id !== record.mars_pipeline.id ||
+      previousPipeline?.state !== record.mars_pipeline.state)) {
+      console.log(`DEPLOY: ${record.env_code} Mars ${record.mars_pipeline.id} ${record.mars_pipeline.state}`);
+      await onProgress(record);
+    }
+    if (mars.error) {
+      record.status = mars.failed ? "pipeline_failed" : "verifying";
+      record.verification_status = mars.failed ? "failed" : "pending";
+      record.reason = mars.error;
+      await onProgress(record);
+      return { verified: false, error: mars.error };
+    }
+    if (mars.success && !record.env_branch && !repositories.length) {
+      record.status = "unverifiable";
+      record.verification_status = "unavailable";
+      record.reason = `Mars 已发布成功，但 ${record.env_code} 没有 GitLab 环境分支映射，无法验证目标提交`;
+      await onProgress(record);
+      return { verified: false, error: record.reason };
+    }
     const observations = await Promise.all(repositories.map((repo) => checkFn(repo)));
     let allPresent = repositories.length > 0;
     const staleDeploys = [];
@@ -1205,8 +1277,9 @@ async function pollDeploymentVerification(record, options = {}) {
     }
     record.verification_attempts = attempt;
     record.last_checked_at = nowFn();
-    if (allPresent) {
+    if (allPresent && mars.success) {
       record.status = "verified";
+      record.reason = "";
       record.verification_status = "verified";
       record.verification_mode = Object.values(record.repositories).every((repo) => repo.target_present_before)
         ? "already_present"
@@ -1215,7 +1288,7 @@ async function pollDeploymentVerification(record, options = {}) {
       await onProgress(record);
       return { verified: true };
     }
-    if (staleDeploys.length) {
+    if (staleDeploys.length && mars.success) {
       // 已经证实这次接测发出去的是合并前的旧提交，再等下去不会有结果，交回上层重触发。
       record.status = "stale_deploy";
       record.verification_status = "stale_deploy";
@@ -1272,7 +1345,13 @@ function printDeployOutput(target, out) {
 function triggerDeploy(state, target) {
   const out = yunkeAction(["mars-branch-deploy-branch", "--app_branch_id", String(state.app_branch_id), "--env_code", target.env_code]);
   printDeployOutput(target, out);
+  let pipelineId;
+  try {
+    const id = JSON.parse(out.res.stdout).structuredContent?.pipeline_id;
+    if (typeof id === "string" && id) pipelineId = id;
+  } catch { /* 旧版本可能只返回受理文本，使用触发前后的流水线 ID 对账。 */ }
   return {
+    pipelineId,
     out,
     accepted: out.ok,
     possiblyAccepted: !out.ok && out.unsure,
@@ -1307,7 +1386,7 @@ function deploymentActionFor(record) {
   // 旧快照合并排除在检测之外，只验证就永远等不到目标提交，所以旧快照的证明必须压过它。
   if (record.status === "stale_deploy" ||
     (record.status === "triggering" && (record.stale_deploys || []).length)) return "trigger";
-  if (["triggering", "verifying"].includes(record.status)) return "verify";
+  if (["triggering", "verifying", "pipeline_failed", "unverifiable"].includes(record.status)) return "verify";
   // 平台已明确「不支持该环境接测」时重试永远不会成功，只能由用户决定跳过。
   if (record.unsupported) return "blocked";
   return "trigger";
@@ -1316,7 +1395,7 @@ function deploymentActionFor(record) {
 // 恢复续跑：沿用同一次触发，只补齐验证需要的字段，绝不再调用接测命令。
 async function resumeVerification(env, state, target, envBranch, record, deps) {
   record.env_branch = envBranch;
-  if (!record.repositories || !Object.keys(record.repositories).length) {
+  if (envBranch && (!record.repositories || !Object.keys(record.repositories).length)) {
     const baseline = await deps.baselineFn(state, envBranch);
     if (baseline.error) stop("ERROR", "deploy", `恢复 ${target.env_code} 内容验证失败: ${baseline.error}`, "deploy");
     record.repositories = baseline.repositories;
@@ -1324,6 +1403,7 @@ async function resumeVerification(env, state, target, envBranch, record, deps) {
     // 旧状态发生在触发之后，此时看到目标 SHA 不能归因到新的触发前基线。
     for (const repo of Object.values(record.repositories)) repo.target_present_before = null;
   }
+  if (["pipeline_failed", "unverifiable"].includes(record.status)) record.status = "verifying";
   if (record.status === "triggering") {
     record.status = "verifying";
     record.trigger_status = record.trigger_status === "pending" ? "possibly_accepted" : record.trigger_status;
@@ -1348,7 +1428,7 @@ async function triggerOnce(env, state, target, envBranch, record, deps) {
   }
 
   // 退避/静默期内目标可能已经自己进来了，所以基线必须在等待之后取。
-  const baseline = await deps.baselineFn(state, envBranch);
+  const baseline = envBranch ? await deps.baselineFn(state, envBranch) : { all_present: false, repositories: {} };
   if (baseline.error) {
     stop("ERROR", "deploy", `记录 ${target.env_code} 部署前基线失败: ${baseline.error}`, "deploy");
   }
@@ -1364,7 +1444,6 @@ async function triggerOnce(env, state, target, envBranch, record, deps) {
     baseline_captured_at: deps.nowFn(),
   });
   state.deploy_results[target.env_code] = record;
-  saveState(env, state);
 
   if (baseline.all_present) {
     record.verified_at = deps.nowFn();
@@ -1374,10 +1453,19 @@ async function triggerOnce(env, state, target, envBranch, record, deps) {
     return record;
   }
 
+  const previous = deps.pipelineFn(state, target);
+  if (previous.error && envBranch) {
+    record.status = "failed";
+    record.reason = `接测尚未触发，读取 Mars 流水线基线失败：${previous.error}`;
+    saveState(env, state);
+    return record;
+  }
+  if (!previous.error) record.previous_pipeline_id = previous.id;
   record.trigger_started_at = deps.nowFn();
   saveState(env, state);
   const fired = deps.triggerFn(state, target);
   record.trigger_attempts = attempts + 1;
+  record.trigger_pipeline_id = fired.pipelineId;
   record.exit_code = fired.out.res.status;
   if (!fired.accepted && !fired.possiblyAccepted) {
     record.status = "failed";
@@ -1404,6 +1492,7 @@ async function triggerAndVerify(env, state, target, envBranch, record, overrides
     nowFn: () => new Date().toISOString(),
     triggerFn: triggerDeploy,
     baselineFn: (currentState, branch) => captureDeploymentBaseline(currentState, branch),
+    pipelineFn: readMarsPipeline,
     pollFn: pollDeploymentVerification,
     ...overrides,
   };
@@ -1415,7 +1504,14 @@ async function triggerAndVerify(env, state, target, envBranch, record, overrides
     // 触发被拒绝 / 基线里目标已经在了：都不需要再验证。
     if (record.status !== "verifying") return record;
 
-    const verified = await deps.pollFn(record, { onProgress: () => saveState(env, state) });
+    const verified = await deps.pollFn(record, {
+      onProgress: () => saveState(env, state),
+      checkMars: () => observeMarsPipeline(record, deps.pipelineFn(state, target)),
+    });
+    if (verified.error) {
+      console.log(`DEPLOY: ${target.env_code} ${record.reason}`);
+      return record;
+    }
     if (verified.verified) return record;
 
     if (verified.stale) {
@@ -1435,8 +1531,8 @@ async function triggerAndVerify(env, state, target, envBranch, record, overrides
       return record;
     }
 
-    record.reason = `触发已受理，但等待约 ${Math.round((VERIFY_POLL_TRIES * VERIFY_POLL_INTERVAL_MS) / 60000)} 分钟后，` +
-      `${record.env_branch} 仍未包含本轮全部目标提交。${verificationTimeoutDetail(record)}` +
+    record.reason = `等待约 ${Math.round((VERIFY_POLL_TRIES * VERIFY_POLL_INTERVAL_MS) / 60000)} 分钟后，` +
+      `仍未同时确认 Mars 发布成功和 ${record.env_branch || "(环境分支无映射)"} 包含全部目标提交。Mars: ${record.mars_pipeline?.state || "等待本轮流水线"}。${verificationTimeoutDetail(record)}` +
       (record.stale_deploys && record.stale_deploys.length
         ? `；本轮此前已发生过旧快照接测（${staleDeployDetail(record)}）`
         : "");
@@ -1477,6 +1573,9 @@ async function stepDeploy(env, state) {
             status: "verifying",
             trigger_status: record.trigger_status,
             target_fingerprint: currentFingerprint,
+            trigger_pipeline_id: record.trigger_pipeline_id,
+            previous_pipeline_id: record.previous_pipeline_id,
+            mars_pipeline: record.mars_pipeline,
             trigger_started_at: record.trigger_started_at,
             trigger_accepted_at: record.trigger_accepted_at,
           })
@@ -1493,38 +1592,6 @@ async function stepDeploy(env, state) {
     }
     if (deploymentActionFor(record) === "blocked") {
       console.log(`\n===== 不再触发 ${target.env_code}（${target.env_name}）：平台已明确不支持该环境接测，重试无意义 =====`);
-      results.push(record);
-      continue;
-    }
-
-    // 没有可靠的环境分支映射时仍执行一次，以保留平台“不支持环境”的既有诊断；
-    // 若平台接受触发，因为无法校验内容，必须 fail closed，绝不能报告完成。
-    if (!envBranch) {
-      // 只有「上一次明确被拒绝」才值得重试；已受理/不确定的触发一律不重复调用。
-      const shouldTrigger = !record || !record.trigger_status ||
-        (record.trigger_status === "rejected" && !record.unsupported);
-      const fired = shouldTrigger ? triggerDeploy(state, target) : null;
-      const accepted = fired ? fired.accepted : record.trigger_status === "accepted";
-      const possiblyAccepted = fired ? fired.possiblyAccepted : record.trigger_status === "possibly_accepted";
-      const triggerStatus = accepted ? "accepted" : possiblyAccepted ? "possibly_accepted" : "rejected";
-      const unverifiableReason = {
-        accepted: `平台已接受触发，但 env_code ${target.env_code} 没有可靠的 GitLab 环境分支映射，无法验证本轮目标提交是否进入测试分支`,
-        possibly_accepted: `触发输出无法确认是否已受理，且 env_code ${target.env_code} 没有可靠的 GitLab 环境分支映射；不会自动重复触发`,
-        rejected: fired ? fired.out.reason.slice(0, 500) : record.reason,
-      }[triggerStatus];
-      record = {
-        ...(record || {}),
-        env_code: target.env_code,
-        env_name: target.env_name,
-        status: triggerStatus === "rejected" ? "failed" : "unverifiable",
-        trigger_status: triggerStatus,
-        verification_status: "unavailable",
-        exit_code: fired ? fired.out.res.status : record.exit_code,
-        unsupported: fired ? fired.unsupported : !!record.unsupported,
-        reason: unverifiableReason,
-      };
-      state.deploy_results[target.env_code] = record;
-      saveState(env, state);
       results.push(record);
       continue;
     }
@@ -1694,6 +1761,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  readMarsPipeline,
+  observeMarsPipeline,
   mergeExpectedMr,
   applyMergedMrInfo,
   buildTargetFingerprint,
