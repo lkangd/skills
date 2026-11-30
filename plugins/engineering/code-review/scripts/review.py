@@ -318,7 +318,17 @@ def review_harness(review):
     return review.get("harness", "claude" if review.get("runner") else review["backend"])
 
 
-def publish_round(project, repo, review, number, changes, workspace_state, known):
+def snapshot_head(repo):
+    # A checkout can have an unborn HEAD even when an explicit baseline resolves.
+    result = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", "HEAD"],
+                            capture_output=True, text=True, check=False)
+    if result.returncode == 1:
+        return None
+    result.check_returncode()
+    return result.stdout.strip()
+
+
+def publish_round(project, repo, review, number, changes, workspace_state, known, head):
     scratch = project / f".preparing-{number}"
     if scratch.is_symlink():
         raise ValueError("review staging directory must not be a symbolic link")
@@ -339,6 +349,7 @@ def publish_round(project, repo, review, number, changes, workspace_state, known
             atomic_text(prompt, prompt.read_text().replace(str(scratch), str(run)))
     data = read_json(scratch / "round.json")
     data["workspace_fingerprints"] = workspace_state
+    data["head"] = head
     write_json(scratch / "round.json", data)
     scratch.rename(run)
     return run
@@ -346,6 +357,7 @@ def publish_round(project, repo, review, number, changes, workspace_state, known
 
 def start(repo, args, config):
     selection = target(repo, args.kind, args.values)
+    head = snapshot_head(repo)
     changes = snapshot(repo, selection)
     workspace_state = workspace_fingerprints(repo, (item.path for item in changes))
     if args.mode == "adversarial" and args.kind in ("commit", "branch", "staged"):
@@ -385,7 +397,7 @@ def start(repo, args, config):
         selection["staged_tree"], selection["staged_worktree"] = staged_scope(repo, project, selection)
     write_json(project / "run.json", review)
     with locked(project):
-        run = publish_round(project, repo, review, 1, changes, workspace_state, "(none)")
+        run = publish_round(project, repo, review, 1, changes, workspace_state, "(none)", head)
         return run_and_report(run, repo, review)
 
 
@@ -485,6 +497,9 @@ def run_and_report(run, repo, review):
     emit({
         "status": "completed", "run_dir": str(run), "findings": str(report),
         "backend": review["backend"], "round": data["number"], "mode": review["mode"],
+        "run_id": run.parent.name,
+        "target": {key: review["target"][key] for key in ("kind", "refs", "paths")},
+        **({"head": data["head"]} if "head" in data else {}),
         "harness": harness,
         "max_rounds": review["max_rounds"], "backlog_dir": review["backlog_dir"],
         "spec_sources": review["spec_sources"], "models": models,
@@ -541,9 +556,10 @@ def next_round(repo, args):
             raise ValueError("The next round requires at least one fixed major or critical finding")
         run = check_paths(repo, project / f"round-{number}")
         if not run.exists():
+            head = snapshot_head(repo)
             changes = snapshot(repo, review["target"], True, project)
             workspace_state = workspace_fingerprints(repo, (item.path for item in changes))
-            publish_round(project, repo, review, number, changes, workspace_state, args.known_issues)
+            publish_round(project, repo, review, number, changes, workspace_state, args.known_issues, head)
         return run_and_report(run, repo, review)
 
 

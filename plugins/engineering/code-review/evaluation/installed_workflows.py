@@ -441,6 +441,10 @@ def exercise_scheduler(plugin, host, repo, env, external):
     cumulative = invoke(*launch, "working-tree", baseline)
     assert_complete(cumulative, external=external)
     run = Path(cumulative["run_dir"])
+    launch_head = command(["git", "rev-parse", "HEAD"], repo).strip()
+    assert cumulative["head"] == launch_head != baseline
+    assert cumulative["run_id"] == run.parent.name
+    assert cumulative["target"] == {"kind": "working-tree", "refs": [baseline], "paths": []}
     paths = json.loads((run / "changed-files.json").read_text())
     assert set(paths) == {"committed.txt", "staged.txt", "math.py", "new.txt"}, paths
     prompt = (run / "prompts/correctness.md").read_text()
@@ -474,7 +478,10 @@ def exercise_scheduler(plugin, host, repo, env, external):
     assert str(run) in invoke(*entry, "resume")["run_dirs"]
     log = Path(env["REVIEW_FIXTURE_LOG"])
     seen = log.read_text().splitlines().count("correctness")
-    assert_complete(invoke(*entry, "resume", "--", str(run)), external=external)
+    command(["git", "commit", "--allow-empty", "-qm", "advance HEAD before resume"], repo)
+    resumed = invoke(*entry, "resume", "--", str(run))
+    assert_complete(resumed, external=external)
+    assert resumed["head"] == launch_head and resumed["run_id"] == run.parent.name
     assert log.read_text().splitlines().count("correctness") == seen
     print(f"{host.capitalize()}: installed manual entries and scheduler review, re-review and resume")
 
