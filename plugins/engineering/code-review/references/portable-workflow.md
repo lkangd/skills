@@ -4,7 +4,7 @@ Use this procedure after an explicit skill invocation. The current session resol
 target and configuration and acts on the report. The bundled scheduler owns each review
 round, including planning, reviewer dispatch, verification, and checkpoints.
 
-1. Run `printenv CODE_REVIEW_CHILD` before other tool calls. If it prints a nonempty
+1. Run `printf '%s\n' "${CODE_REVIEW_CHILD:-}"` before other tool calls. If it prints a nonempty
    value, refuse the recursive invocation and stop. Use the Git root of the workspace
    where the user invoked the skill. In Claude Code, copy the rendered plugin install
    path from the skill into tool calls as an absolute path. In Codex and Pi, start

@@ -11,7 +11,7 @@ allowed-tools:
   - Bash(git status:*)
   - Bash(mkdir:*)
   - Bash(python3:*)
-  - Bash(printenv:*)
+  - Bash(printf '%s\n' "${CODE_REVIEW_CHILD:-}")
   - Bash(test:*)
   - Read
   - Grep
