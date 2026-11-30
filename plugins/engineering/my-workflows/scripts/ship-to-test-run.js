@@ -783,7 +783,7 @@ async function closeMrWithNothingToMerge(state, mr, latestBody, fetchFn = glFetc
   // 又推了提交时，MR 里装着还没合并的东西，关掉它等于把别人的改动悄悄丢掉。
   // 读不到当前 head 就证明不了，一律不关（fail closed）。
   const head = mrHeadSha(latestBody);
-  if (head !== mr.expected_sha) {
+  if (!head || head !== mr.expected_sha) {
     return { empty: false, head_moved: head || null };
   }
 
@@ -791,12 +791,18 @@ async function closeMrWithNothingToMerge(state, mr, latestBody, fetchFn = glFetc
   if (landed.error) return { error: landed.error };
   if (!landed.on) return { empty: false };
 
+  const base = `${projBase}/merge_requests/${mr.iid}`;
+  const latest = await fetchFn(base);
+  if (latest.status !== 200 || latest.body?.state !== "opened" || mrHeadSha(latest.body) !== head) {
+    return { error: `关闭前复核 MR !${mr.iid} 失败 HTTP ${latest.status} ${mergeSnapshot(latest.body)}` };
+  }
+
   // 本轮提交已经在目标分支上 ⇒ 源分支到它为止的内容全部都在，MR 确实是空的。
   // target_sha 仍然留给 deploy 前的落地确认去解析，保证「要接测的提交」只有那一个出处。
   mr.already_on_target = true;
   mr.closed_reason = `本轮提交 ${String(mr.expected_sha).slice(0, 10)} 已经在 ${state.f_branch} 上（上一轮已合并），该 MR 没有可合并的内容`;
 
-  const res = await fetchFn(`${projBase}/merge_requests/${mr.iid}?state_event=close`, "PUT");
+  const res = await fetchFn(`${base}?state_event=close`, "PUT");
   if (res.status === 200 && res.body && res.body.state === "closed") {
     mr.state = "closed";
     mr.close_error = null;
@@ -821,75 +827,99 @@ function recordClosedMr(state, mr) {
   });
 }
 
+const PENDING_MERGE_STATUSES = new Set(["checking", "unchecked", "preparing", "approvals_syncing", "ci_still_running"]);
+const MERGE_POLLS = 5;
+const MERGE_PUT_LIMIT = 3;
+
+function mergeSnapshot(body) {
+  return JSON.stringify({
+    state: body?.state ?? null,
+    head: mrHeadSha(body) || null,
+    detailed_merge_status: body?.detailed_merge_status ?? null,
+    merge_status: body?.merge_status ?? null,
+    pipeline: body?.head_pipeline?.status ?? body?.pipeline?.status ?? null,
+    merge_error: typeof body?.merge_error === "string" ? body.merge_error.slice(0, 300) : null,
+    has_conflicts: body?.has_conflicts ?? null,
+    can_merge: body?.user?.can_merge ?? null,
+  });
+}
+
+async function mergeExpectedMr(state, mr, fetchFn = glFetch, sleepFn = sleep, log = console.log) {
+  const base = `${projBaseOf(mr)}/merge_requests/${mr.iid}`;
+  let puts = 0;
+  let pendingReads = 0;
+  let lastPut = null;
+  while (true) {
+    const info = await fetchFn(base);
+    const body = info.body;
+    const snapshot = mergeSnapshot(body);
+    const detail = `MR !${mr.iid} GET HTTP ${info.status} ${snapshot}` +
+      (lastPut === null ? "" : `，上次 PUT ${lastPut}`);
+    log(`MERGE: ${detail}`);
+    if (info.status !== 200) return { error: detail };
+    if (!mr.expected_sha || mrHeadSha(body) !== mr.expected_sha) {
+      return { error: `${detail}，无法确认本轮 HEAD ${mr.expected_sha || "(缺失)"}` };
+    }
+    if (body.state === "merged") return applyMergedMrInfo(mr, body);
+    if (body.state !== "opened") return { error: detail };
+
+    const status = body.detailed_merge_status || body.merge_status;
+    if (status === "commits_status") {
+      const empty = await closeMrWithNothingToMerge(state, mr, body, fetchFn);
+      if (empty.empty) return empty;
+      return { error: `${detail}，${empty.error || "本轮提交尚未落地"}` };
+    }
+    if (body.has_conflicts || body.user?.can_merge === false) return { error: detail };
+    if (lastPut !== null && (lastPut !== "HTTP 422" || puts >= MERGE_PUT_LIMIT)) {
+      return { error: detail };
+    }
+    if (PENDING_MERGE_STATUSES.has(status)) {
+      if (++pendingReads >= MERGE_POLLS) return { error: `${detail}，等待合并检查超时` };
+      log(`MERGE: MR !${mr.iid} 等待合并检查后重新查询`);
+      await sleepFn(3000);
+      continue;
+    }
+    if (status !== "mergeable" && status !== "can_be_merged") return { error: detail };
+    if (lastPut !== null) {
+      log(`MERGE: MR !${mr.iid} 将重试合并，退避后重新检查 HEAD 和状态`);
+      await sleepFn(puts * 3000);
+      lastPut = null;
+      continue;
+    }
+
+    puts++;
+    let res;
+    try {
+      res = await fetchFn(`${base}/merge?sha=${encodeURIComponent(mr.expected_sha)}`, "PUT");
+    } catch {
+      lastPut = "响应读取失败";
+      log(`MERGE: MR !${mr.iid} PUT #${puts} ${lastPut}，重新查询`);
+      continue;
+    }
+    lastPut = `HTTP ${res.status}`;
+    log(`MERGE: MR !${mr.iid} PUT #${puts} ${lastPut} ${mergeSnapshot(res.body)}`);
+    if (res.status === 200 && res.body?.state === "merged" && mrHeadSha(res.body) === mr.expected_sha) {
+      return applyMergedMrInfo(mr, res.body);
+    }
+    // 失败、响应不完整或已被其他调用合并时，统一用下一次 GET 对账。
+  }
+}
+
 async function stepMerge(env, state) {
   if (!state.mrs.length) {
     stop("ERROR", "merge", "状态文件中没有 MR 记录，无法合并，请从 create 步骤重跑", "create");
   }
   for (const mr of state.mrs) {
     if (isSettledMr(mr)) continue;
-    const base = `${projBaseOf(mr)}/merge_requests/${mr.iid}`;
-
-    // 等待 GitLab 完成可合并性检查；若上次 PUT 已成功但脚本未落盘，先对账再决定是否发送 PUT。
-    let reconciled = false;
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const info = await glFetch(base);
-      if (info.status !== 200) break;
-      if (info.body && info.body.state === "merged") {
-        const applied = applyMergedMrInfo(mr, info.body);
-        if (applied.error) stop("ERROR", "merge", `${applied.error}，已停止，不能继续部署旧 MR`, "create");
-        saveState(env, state);
-        reconciled = true;
-        break;
-      }
-      const mergeStatus = info.body.detailed_merge_status || info.body.merge_status;
-      if (!["checking", "unchecked", "preparing"].includes(mergeStatus)) break;
-      await sleep(3000);
-    }
-    if (reconciled) continue;
-
-    const res = await glFetch(`${base}/merge`, "PUT");
-    if (res.status === 200 && res.body && res.body.state === "merged") {
-      const applied = applyMergedMrInfo(mr, res.body);
-      if (applied.error) stop("ERROR", "merge", `${applied.error}，已停止，不能继续部署旧 MR`, "create");
-      saveState(env, state);
-      continue;
-    }
-
-    // PUT 响应可能丢失或滞后；失败前再 GET 一次，避免已经合并却永久卡在 merge。
-    const after = await glFetch(base);
-    if (after.status === 200 && after.body && after.body.state === "merged") {
-      const applied = applyMergedMrInfo(mr, after.body);
-      if (applied.error) stop("ERROR", "merge", `${applied.error}，已停止，不能继续部署旧 MR`, "create");
-      saveState(env, state);
-      continue;
-    }
-
-    // 「MR 建出来了却合不了」最常见的原因是这次要合的内容上一轮已经进了 f。
-    // 判据要用刚刚取回的 MR 实况（after.body），而不是 create 时的旧认知。
-    const emptied = await closeMrWithNothingToMerge(state, mr, after.body);
-    if (emptied.error) {
-      stop("ERROR", "merge", `判断 ${mr.web_url} 是否为空 MR 时 ${emptied.error}`, "merge");
-    }
-    if (emptied.empty) {
+    const result = await mergeExpectedMr(state, mr);
+    if (result.error) stop("ERROR", "merge", `${mr.web_url} ${result.error}`, "merge");
+    if (result.empty) {
       recordClosedMr(state, mr);
-      saveState(env, state);
       console.log(`NOTE: ${mr.web_url} 无可合并内容（${mr.closed_reason}）` +
-        (mr.close_error ? `，关闭失败：${mr.close_error}；` : `，已关闭该 MR；`) +
+        (mr.close_error ? `，关闭失败：${mr.close_error}；` : "，已关闭该 MR；") +
         `本轮内容已在 ${state.f_branch} 上，继续后续流程`);
-      continue;
     }
-
-    stop("ERROR", "merge",
-      `合并 ${mr.web_url} 失败 HTTP ${res.status}（常见原因: 流水线未通过/需要审批/存在冲突）。` +
-      (emptied.head_moved
-        ? `另注：该 MR 当前 head 是 ${emptied.head_moved.slice(0, 10)}，已经不是本轮提交 ` +
-          `${String(mr.expected_sha).slice(0, 10)}（dev 分支上有本轮之外的新提交），因此不能按「空 MR」关闭；` +
-          `请先确认这些提交是否也要一起接测。`
-        : emptied.head_moved === null
-          ? `另注：这次没能读到该 MR 的当前 head，无法证明它是「空 MR」，因此没有关闭它。`
-          : `已确认本轮提交 ${String(mr.expected_sha).slice(0, 10)} 还不在 ${state.f_branch} 上，所以不是「无内容可合并的空 MR」。`) +
-      `\n${JSON.stringify(res.body).slice(0, 1200)}\n请向用户说明并等待处理，处理完后续跑`,
-      "merge");
+    saveState(env, state);
   }
   stepOk("merge", state.mrs.map((m) => `${m.web_url || m.merged_sha}${m.already_on_target ? "(closed:空 MR)" : ""}`).join(", "));
 }
@@ -1664,6 +1694,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  mergeExpectedMr,
   applyMergedMrInfo,
   buildTargetFingerprint,
   captureDeploymentBaseline,

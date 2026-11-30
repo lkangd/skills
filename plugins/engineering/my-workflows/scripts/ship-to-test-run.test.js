@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const {
+  mergeExpectedMr,
   applyMergedMrInfo,
   captureDeploymentBaseline,
   classifyReviewerMissingRepos,
@@ -193,7 +194,7 @@ function emptyMr() {
 }
 
 // 用一个假的 GitLab：commit refs 决定「本轮提交在不在 f 上」，PUT 记录关闭动作
-function gitlabStub({ onTargetBranch, closeStatus = 200 }) {
+function gitlabStub({ onTargetBranch, closeStatus = 200, beforeClose = mrBody() }) {
   const calls = [];
   return {
     calls,
@@ -205,6 +206,7 @@ function gitlabStub({ onTargetBranch, closeStatus = 200 }) {
       if (url.includes("state_event=close")) {
         return { status: closeStatus, body: closeStatus === 200 ? { state: "closed" } : { message: "403 Forbidden" } };
       }
+      if (method === "GET" && url.endsWith("/merge_requests/42")) return { status: 200, body: beforeClose };
       throw new Error(`未预期的请求: ${method} ${url}`);
     },
   };
@@ -214,6 +216,116 @@ function gitlabStub({ onTargetBranch, closeStatus = 200 }) {
 function mrBody(sha = "c60affe123") {
   return { state: "opened", sha, detailed_merge_status: "commits_status" };
 }
+
+function mergeReply(status, fields = {}, http = 200) {
+  return { status: http, body: { ...mrBody(), detailed_merge_status: status, ...fields } };
+}
+
+async function runMerge(replies, onTargetBranch = false) {
+  const mr = emptyMr();
+  const gitlab = gitlabStub({ onTargetBranch });
+  const requests = [];
+  const delays = [];
+  const trace = [];
+  const fetchFn = async (url, method = "GET") => {
+    if (url.includes("/repository/") || url.includes("state_event=")) return gitlab.fetchFn(url, method);
+    const path = url.split("/merge_requests/42")[1];
+    requests.push(method + path);
+    assert.ok(replies.length, "unexpected request " + method + path);
+    const reply = replies.shift();
+    if (reply instanceof Error) throw reply;
+    return reply;
+  };
+  const result = await mergeExpectedMr(emptyMrState(), mr, fetchFn, async ms => delays.push(ms), line => trace.push(line));
+  assert.equal(replies.length, 0);
+  return { result, requests, delays, trace, mr, gitlab };
+}
+
+const ready = mergeReply("mergeable", { head_pipeline: { status: "running" } });
+const merged = mergeReply("mergeable", { state: "merged", merge_commit_sha: "target" });
+const pinnedPut = "PUT/merge?sha=c60affe123";
+
+test("waits for readiness and merges the expected SHA while an optional pipeline runs", async () => {
+  const run = await runMerge([mergeReply("checking"), ready, merged]);
+  assert.deepEqual(run.requests, ["GET", "GET", pinnedPut]);
+  assert.equal(run.mr.merge_commit_sha, "target");
+  assert.equal(run.delays.length, 1);
+});
+
+test("times out pending checks without sending a merge request", async () => {
+  const run = await runMerge(Array(5).fill(mergeReply("preparing")));
+  assert.match(run.result.error, /超时/);
+  assert.deepEqual(run.requests, Array(5).fill("GET"));
+  assert.equal(run.delays.length, 4);
+});
+
+const rejected = { status: 422, body: { message: "Branch cannot be merged" } };
+
+test("reconciles a 422 and rechecks readiness before retrying the same SHA", async () => {
+  const run = await runMerge([ready, rejected, mergeReply("checking"), ready, ready, merged]);
+  assert.deepEqual(run.requests, ["GET", pinnedPut, "GET", "GET", "GET", pinnedPut]);
+  assert.equal(run.mr.state, "merged");
+  assert.match(run.trace.join("\n"), /HTTP 422/);
+  assert.match(run.trace.join("\n"), /"pipeline":"running"/);
+  assert.match(run.trace.join("\n"), /重试/);
+});
+
+test("bounds repeated mergeable 422s and reconciles the last attempt", async () => {
+  const run = await runMerge([ready, rejected, ready, ready, rejected, ready, ready, rejected, ready]);
+  assert.equal(run.requests.filter(r => r === pinnedPut).length, 3);
+  assert.match(run.result.error, /HTTP 422/);
+});
+
+test("accepts a matching merged HEAD after an ambiguous PUT or on resume", async () => {
+  for (const replies of [[ready, new Error("response lost"), merged], [ready, rejected, merged], [merged]]) {
+    const run = await runMerge(replies);
+    assert.equal(run.mr.merge_commit_sha, "target");
+    assert.equal(run.delays.length, 0);
+  }
+});
+
+test("stops at a blocked or unreadable MR even when the legacy status says ready", async () => {
+  for (const reply of [
+    mergeReply("not_approved", { merge_status: "can_be_merged" }),
+    mergeReply("mergeable", { has_conflicts: true }),
+    mergeReply("mergeable", { user: { can_merge: false } }),
+    mergeReply("unknown"), mergeReply("mergeable", {}, 503),
+  ]) {
+    const run = await runMerge([ready, rejected, reply]);
+    assert.ok(run.result.error);
+    assert.deepEqual(run.requests, ["GET", pinnedPut, "GET"]);
+    assert.equal(run.delays.length, 0);
+  }
+  const denied = await runMerge([ready, { status: 403 }, ready]);
+  assert.match(denied.result.error, /HTTP 403/);
+});
+
+test("stops if the HEAD changes during polling, during PUT or before a retry", async () => {
+  const moved = mergeReply("mergeable", { sha: "later" });
+  for (const replies of [
+    [mergeReply("checking"), moved],
+    [ready, { status: 409 }, moved],
+    [ready, rejected, ready, moved],
+    [ready, rejected, mergeReply("mergeable", { state: "merged", sha: null })],
+  ]) {
+    const run = await runMerge(replies, true);
+    assert.match(run.result.error, /本轮 HEAD/);
+    assert.equal(run.mr.state, "opened");
+    assert.deepEqual(run.gitlab.calls, []);
+    assert.ok(run.requests.filter(r => r !== "GET").every(r => r === pinnedPut));
+  }
+});
+
+test("handles an empty MR only after confirming the expected commit on target", async () => {
+  for (const landed of [true, false]) {
+    const empty = mergeReply("commits_status");
+    const run = await runMerge(landed ? [empty, empty] : [empty], landed);
+    assert.equal(run.mr.state, landed ? "closed" : "opened");
+    assert.equal(Boolean(run.result.empty), landed);
+    assert.equal(Boolean(run.result.error), !landed);
+    assert.deepEqual(run.requests, landed ? ["GET", "GET"] : ["GET"]);
+  }
+});
 
 test("closes an MR that has nothing left to merge and keeps the pipeline going", async () => {
   const mr = emptyMr();
@@ -272,6 +384,13 @@ test("never closes an MR whose head moved past this round's commit", async () =>
     assert.equal(isSettledMr(mr), false);
   }
   assert.deepEqual(gitlab.calls, [], "证明不了就一个请求都不该发出去");
+});
+
+test("leaves an empty MR open if a push arrives during the target containment check", async () => {
+  const run = await runMerge([mergeReply("commits_status"), mergeReply("mergeable", { sha: "later" })], true);
+  assert.ok(run.result.error);
+  assert.equal(run.mr.state, "opened");
+  assert.ok(run.gitlab.calls.every(request => !request.startsWith("PUT")));
 });
 
 test("keeps going but reports it when the close call itself fails", async () => {
