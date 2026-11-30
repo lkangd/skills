@@ -727,7 +727,7 @@ test("a rejected trigger is never followed by verification polling", async () =>
 test("does not trust an hours-old accepted trigger after the target changed", () => {
   // 2026-08-24 实测复现：进程被杀死、resume_from 没能落盘 → 整条流水线从 sync 重跑一遍，
   // create 阶段因为空 MR 修复把目标从 41f45411 换成了 c60affe123，指纹因此改变；
-  // 3.5 小时前的 03:03 触发被当成「还在跑」，deploy 只验证不重触发，白等满 10 分钟。
+  // 3.5 小时前的 03:03 触发被当成「还在跑」，deploy 只验证不重触发，白等整个验证窗口。
   const now = () => Date.parse("2026-08-24T06:32:00.000Z");
 
   assert.equal(

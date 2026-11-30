@@ -928,8 +928,9 @@ async function stepMerge(env, state) {
 // 部署后再确认该 SHA 已进入测试分支；yunke 的“成功”文本只代表触发被接受。
 const LAND_POLL_TRIES = 20;
 const LAND_POLL_INTERVAL_MS = 3000;
-const VERIFY_POLL_TRIES = 61;
+const VERIFY_WAIT_MINUTES = 30;
 const VERIFY_POLL_INTERVAL_MS = 10000;
+const VERIFY_POLL_TRIES = 1 + VERIFY_WAIT_MINUTES * 60000 / VERIFY_POLL_INTERVAL_MS;
 // 「目标侧 SHA 已在 GitLab 的 f 分支上」并不代表 Mars 也看见了：Mars 接测读的是它自己那份
 // f 分支快照，MR 刚合并就触发会把「合并前的 f」发到测试分支（空接测）。两道防线：
 //   1) 合并落地后先补足静默期再触发，让 Mars 有时间刷新（不够也不会误判，只是概率问题）；
@@ -1531,7 +1532,7 @@ async function triggerAndVerify(env, state, target, envBranch, record, overrides
       return record;
     }
 
-    record.reason = `等待约 ${Math.round((VERIFY_POLL_TRIES * VERIFY_POLL_INTERVAL_MS) / 60000)} 分钟后，` +
+    record.reason = `等待约 ${VERIFY_WAIT_MINUTES} 分钟后，` +
       `仍未同时确认 Mars 发布成功和 ${record.env_branch || "(环境分支无映射)"} 包含全部目标提交。Mars: ${record.mars_pipeline?.state || "等待本轮流水线"}。${verificationTimeoutDetail(record)}` +
       (record.stale_deploys && record.stale_deploys.length
         ? `；本轮此前已发生过旧快照接测（${staleDeployDetail(record)}）`
