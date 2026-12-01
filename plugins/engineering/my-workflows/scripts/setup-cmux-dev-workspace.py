@@ -144,7 +144,8 @@ def list_panes(cmux: Cmux, workspace_ref: str, window_ref: str) -> list[dict]:
     panes = data.get("panes")
     if not isinstance(panes, list):
         fail("cmux list-panes did not return a pane list")
-    return panes
+    # Global dock panes have no pixel frame and are outside the split layout.
+    return [pane for pane in panes if isinstance(pane.get("pixel_frame"), dict)]
 
 
 def wait_for_new_panes(
@@ -404,6 +405,8 @@ def setup(name: str, worktree: str, folder_existed: bool) -> int:
 
 
 def self_test() -> None:
+    from unittest.mock import Mock, patch
+
     stacked = [
         {"ref": "a", "pixel_frame": {"x": 0, "y": 0}},
         {"ref": "b", "pixel_frame": {"x": 0, "y": 100}},
@@ -419,6 +422,31 @@ def self_test() -> None:
     ]
     top, bottom = pick_right_column_targets(grid)
     assert top["ref"] == "tr" and bottom["ref"] == "br", (top, bottom)
+
+    dock = {"ref": "dock", "dock_scope": "global", "selected_surface_ref": "dock-surface"}
+    first = {**stacked[0], "selected_surface_ref": "surface:1"}
+    second = {**stacked[1], "selected_surface_ref": "surface:2"}
+    cmux = Mock(spec=Cmux)
+    cmux.run.side_effect = [
+        {"panes": [first, dock]},
+        "",
+        {"panes": [first, dock, second]},
+        "user@host ~ %",
+        "",
+        "",
+        "user@host ~ %",
+        "",
+        "",
+    ]
+    with patch.object(time, "sleep"):
+        action = add_panes_for_worktree(cmux, "workspace:2", "window:1", "/tmp/worktree")
+    assert action == "split one pane into two stacked panes", action
+    commands = [call.args[0] for call in cmux.run.call_args_list]
+    assert commands[1][:2] == ["new-split", "down"], commands
+    assert [command[-3:] for command in commands if command[0] == "send"] == [
+        ["surface:1", "--", "cd /tmp/worktree"],
+        ["surface:2", "--", "cd /tmp/worktree"],
+    ], commands
 
     tree = {
         "windows": [
