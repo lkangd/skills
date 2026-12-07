@@ -564,6 +564,7 @@ function deployState() {
 
 function deployDeps(overrides) {
   return {
+    queryFn: () => ({ ok: false, reason: "no stage log" }),
     pipelineFn: () => ({ id: "previous", stages: [] }),
     sleepFn: async () => {},
     nowFn: () => "2026-08-24T03:04:00.000Z",
@@ -1110,4 +1111,38 @@ test("does not skip the primary repo or unrelated create failures", () => {
 
   assert.equal(classified.skipped.length, 0);
   assert.equal(classified.hard.length, 2);
+});
+
+test("uses only the failed merge stage of the pinned Mars pipeline to identify a recovery branch", () => {
+  const state = deployState();
+  const sha = "90a3d1b8" + "a".repeat(32);
+  state.mrs[0].target_sha = sha;
+  const branch = "temp-90a3d1b8-f-topic-test";
+  const snapshot = { id: "0001", state: "FAILED", stages: [
+    { name: "分支合并", state: "FAILED", stage_id: "0002" },
+  ] };
+  const log = [
+    "分支合并成功", "仓库：git@git.example:group/other.git", "分支合并冲突",
+    "仓库：git@git.example:group/project.git", "源：" + sha, "临时分支：" + branch,
+    "目标分支：test", "冲突文件：", "  - .gitignore", "git push origin test",
+  ].join("\n");
+  function inspect(content, truncated = false) {
+    const record = { trigger_pipeline_id: "0001", env_branch: "test" };
+    const result = observeMarsPipeline(record, snapshot, state, args => {
+      assert.deepEqual(args, ["mars-branch-query-pipeline-stage-log", "--pipeline_id", "0001",
+        "--stage_id", "0002", "--max_chars", "150000"]);
+      return { ok: true, json: { structuredContent: { logs: [{ content }], truncated } } };
+    });
+    assert.equal(result.failed, true);
+    assert.doesNotMatch(result.error, /git push origin test/);
+    return record.merge_conflicts;
+  }
+  assert.deepEqual(inspect(log), [{ repository: "group/project", source_sha: sha, temp_branch: branch, target: "test" }]);
+  assert.equal(inspect(log, true), undefined);
+  for (const invalid of [log.replace("group/project", "group/other"), log.replace(sha, "b".repeat(40)),
+    log.replace(branch, "temp-90a3d1b8-f-other-test"), log.replace("目标分支：test", "目标分支：prod"), "构建失败"]) {
+    assert.equal(inspect(invalid), undefined);
+  }
+  const changed = observeMarsPipeline({ trigger_pipeline_id: "other" }, snapshot, state, () => assert.fail("wrong pipeline"));
+  assert.match(changed.error, /不一致/);
 });

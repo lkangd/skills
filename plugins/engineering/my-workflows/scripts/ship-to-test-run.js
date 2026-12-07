@@ -1197,11 +1197,45 @@ function readMarsPipeline(state, target, query = yunkeQuery) {
   return {
     id: data.pipeline_id || null, state: data.state, branch_status: item.pipeline_status,
     message: data.err_message || "",
-    stages: (data.stages || []).map(({ stage_id, name, state, start_time }) => ({ stage_id, name, state, start_time })),
+    stages: (data.stages || []).map(({ stage_id, name, state, start_time, can_query_log }) =>
+      ({ stage_id, name, state, start_time, can_query_log })),
   };
 }
 
-function observeMarsPipeline(record, snapshot) {
+// 只读本轮已对账的失败阶段。日志是数据，绝不执行其中的命令。
+function readMarsConflicts(state, record, stage, query) {
+  const pipeline = record.mars_pipeline;
+  if (!pipeline.id || !stage.stage_id || stage.can_query_log === false) {
+    return { error: "缺少可查询的分支合并阶段或日志权限" };
+  }
+  const result = query(["mars-branch-query-pipeline-stage-log", "--pipeline_id", pipeline.id,
+    "--stage_id", stage.stage_id, "--max_chars", "150000"]);
+  const data = result.json?.structuredContent;
+  if (!result.ok || result.json?.isError || !Array.isArray(data?.logs) || data.truncated) {
+    return { error: data?.truncated ? "分支合并日志被截断" : result.reason || data?.err_message || "无法读取分支合并日志" };
+  }
+  const log = data.logs.map(entry => entry?.content || "").join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+  const blocks = log.split(/^分支合并冲突\s*$/m).slice(1);
+  if (!blocks.length) return { error: "日志未确认分支合并冲突" };
+  const conflicts = [];
+  for (const block of blocks) {
+    const fields = /^\s*仓库：([^\r\n]+)\r?\n源：([a-f0-9]{40})\r?\n临时分支：([^\r\n]+)\r?\n目标分支：test\s*$/m.exec(block);
+    if (!fields || record.env_branch !== "test") return { error: "无法核实冲突仓库、源提交或目标分支" };
+    const [, remote, sha, branch] = fields;
+    const repo = state.mrs.find(mr => {
+      const path = mr.gl_project_path.replace(/\.git$/, "");
+      return mr.target_sha === sha && [`${mr.gl_host}/${path}`, `git@${new URL(mr.gl_host).hostname}:${path}`]
+        .includes(remote.replace(/\.git$/, ""));
+    });
+    if (!repo || branch !== `temp-${sha.slice(0, 8)}-${state.f_branch}-test`) {
+      return { error: "Mars 分配的仓库、源 SHA 或临时分支与本轮目标不符" };
+    }
+    conflicts.push({ repository: repo.gl_project_path, source_sha: sha, temp_branch: branch, target: "test" });
+  }
+  return { conflicts };
+}
+
+function observeMarsPipeline(record, snapshot, state, query = yunkeQuery) {
   if (snapshot.error) return { error: `查询 Mars 流水线失败：${snapshot.error}` };
   if (!snapshot.id) return { pending: true };
   if (record.trigger_pipeline_id && snapshot.id !== record.trigger_pipeline_id) {
@@ -1219,11 +1253,26 @@ function observeMarsPipeline(record, snapshot) {
     return { error: `Mars 最新流水线已切换至 ${snapshot.id}，请核实本轮流水线 ${record.mars_pipeline.id}` };
   }
   record.mars_pipeline = snapshot;
+  delete record.merge_conflicts;
   const failed = value => /^(FAIL(?:ED|URE)?|ERROR|CANCEL(?:L?ED)?|ABORTED|TIMEOUT|发布失败)$/i.test(value);
   const failures = snapshot.stages.filter(stage => failed(stage.state));
   if (failed(snapshot.state) || failures.length) {
-    return { failed: true, error: `Mars 流水线 ${snapshot.id} ${snapshot.state || ""}，` +
-      `${failures.map(stage => `${stage.name} (${stage.state}, stage_id=${stage.stage_id})`).join(", ")} ${snapshot.message}`.trim() };
+    let error = `Mars 流水线 ${snapshot.id} ${snapshot.state || ""}，` +
+      `${failures.map(stage => `${stage.name} (${stage.state}, stage_id=${stage.stage_id})`).join(", ")} ${snapshot.message || ""}`.trim();
+    const mergeStages = failures.filter(stage => stage.name === "分支合并");
+    if (state && mergeStages.length) {
+      const result = mergeStages.length === 1
+        ? readMarsConflicts(state, record, mergeStages[0], query)
+        : { error: "存在多个失败的分支合并阶段" };
+      error += "。禁止将 test 合入 f/dev 或直接推送 test，禁止删除接测断点。";
+      if (result.error) {
+        error += `${result.error}，请在 Mars 核实临时分支，停止 Git 写操作。`;
+      } else {
+        record.merge_conflicts = result.conflicts;
+        error += `仅在 Mars 分配的临时分支合入 origin/test：${JSON.stringify(result.conflicts)}。推送后在 Mars 继续原流水线。`;
+      }
+    }
+    return { failed: true, error };
   }
   return { success: snapshot.state === "SUCCESS" };
 }
@@ -1494,6 +1543,7 @@ async function triggerAndVerify(env, state, target, envBranch, record, overrides
     triggerFn: triggerDeploy,
     baselineFn: (currentState, branch) => captureDeploymentBaseline(currentState, branch),
     pipelineFn: readMarsPipeline,
+    queryFn: yunkeQuery,
     pollFn: pollDeploymentVerification,
     ...overrides,
   };
@@ -1507,7 +1557,7 @@ async function triggerAndVerify(env, state, target, envBranch, record, overrides
 
     const verified = await deps.pollFn(record, {
       onProgress: () => saveState(env, state),
-      checkMars: () => observeMarsPipeline(record, deps.pipelineFn(state, target)),
+      checkMars: () => observeMarsPipeline(record, deps.pipelineFn(state, target), state, deps.queryFn),
     });
     if (verified.error) {
       console.log(`DEPLOY: ${target.env_code} ${record.reason}`);
