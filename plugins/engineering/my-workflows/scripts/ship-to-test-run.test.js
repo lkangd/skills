@@ -255,16 +255,16 @@ test("waits for readiness and merges the expected SHA while an optional pipeline
 });
 
 test("times out pending checks without sending a merge request", async () => {
-  const run = await runMerge(Array(5).fill(mergeReply("preparing")));
+  const run = await runMerge(Array(184).fill(mergeReply("preparing")));
   assert.match(run.result.error, /超时/);
-  assert.deepEqual(run.requests, Array(5).fill("GET"));
-  assert.equal(run.delays.length, 4);
+  assert.deepEqual(run.requests, Array(184).fill("GET"));
+  assert.equal(run.delays.reduce((a, b) => a + b, 0), 1800000);
 });
 
 const rejected = { status: 422, body: { message: "Branch cannot be merged" } };
 
 test("reconciles a 422 and rechecks readiness before retrying the same SHA", async () => {
-  const run = await runMerge([ready, rejected, mergeReply("checking"), ready, ready, merged]);
+  const run = await runMerge([ready, rejected, mergeReply("checking"), mergeReply("mergeable"), ready, merged]);
   assert.deepEqual(run.requests, ["GET", pinnedPut, "GET", "GET", "GET", pinnedPut]);
   assert.equal(run.mr.state, "merged");
   assert.match(run.trace.join("\n"), /HTTP 422/);
@@ -273,7 +273,8 @@ test("reconciles a 422 and rechecks readiness before retrying the same SHA", asy
 });
 
 test("bounds repeated mergeable 422s and reconciles the last attempt", async () => {
-  const run = await runMerge([ready, rejected, ready, ready, rejected, ready, ready, rejected, ready]);
+  const done = mergeReply("mergeable");
+  const run = await runMerge([ready, rejected, done, done, rejected, done, done, rejected, done]);
   assert.equal(run.requests.filter(r => r === pinnedPut).length, 3);
   assert.match(run.result.error, /HTTP 422/);
 });
@@ -1145,4 +1146,20 @@ test("uses only the failed merge stage of the pinned Mars pipeline to identify a
   }
   const changed = observeMarsPipeline({ trigger_pipeline_id: "other" }, snapshot, state, () => assert.fail("wrong pipeline"));
   assert.match(changed.error, /不一致/);
+});
+
+test("keeps watching the MR through successive CI checks beyond twelve seconds", async () => {
+  const run = await runMerge([...Array(8).fill(mergeReply("checking")),
+    mergeReply("ci_still_running", { head_pipeline: { status: "success" } }), ready, merged]);
+  assert.equal(run.delays.length, 9);
+  assert.equal(run.mr.state, "merged");
+});
+
+test("waits after a refused direct merge during CI and checks the head again", async () => {
+  for (const status of [405, 422]) {
+    const done = mergeReply("mergeable");
+    const run = await runMerge([ready, { status }, ready, mergeReply("ci_still_running"), done, done, merged]);
+    assert.deepEqual(run.requests, ["GET", pinnedPut, "GET", "GET", "GET", "GET", pinnedPut]);
+    assert.equal(run.mr.state, "merged");
+  }
 });

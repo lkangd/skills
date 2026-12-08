@@ -828,7 +828,8 @@ function recordClosedMr(state, mr) {
 }
 
 const PENDING_MERGE_STATUSES = new Set(["checking", "unchecked", "preparing", "approvals_syncing", "ci_still_running"]);
-const MERGE_POLLS = 5;
+const ACTIVE_CI = new Set(["created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"]);
+const MERGE_WAIT_MS = 30 * 60 * 1000;
 const MERGE_PUT_LIMIT = 3;
 
 function mergeSnapshot(body) {
@@ -847,7 +848,7 @@ function mergeSnapshot(body) {
 async function mergeExpectedMr(state, mr, fetchFn = glFetch, sleepFn = sleep, log = console.log) {
   const base = `${projBaseOf(mr)}/merge_requests/${mr.iid}`;
   let puts = 0;
-  let pendingReads = 0;
+  let waited = 0;
   let lastPut = null;
   while (true) {
     const info = await fetchFn(base);
@@ -870,16 +871,22 @@ async function mergeExpectedMr(state, mr, fetchFn = glFetch, sleepFn = sleep, lo
       return { error: `${detail}，${empty.error || "本轮提交尚未落地"}` };
     }
     if (body.has_conflicts || body.user?.can_merge === false) return { error: detail };
-    if (lastPut !== null && (lastPut !== "HTTP 422" || puts >= MERGE_PUT_LIMIT)) {
+    const ready = status === "mergeable" || status === "can_be_merged";
+    const pending = PENDING_MERGE_STATUSES.has(status);
+    if (!ready && !pending) return { error: detail };
+    if (lastPut !== null && (!["HTTP 405", "HTTP 422"].includes(lastPut) || puts >= MERGE_PUT_LIMIT)) {
       return { error: detail };
     }
-    if (PENDING_MERGE_STATUSES.has(status)) {
-      if (++pendingReads >= MERGE_POLLS) return { error: `${detail}，等待合并检查超时` };
-      log(`MERGE: MR !${mr.iid} 等待合并检查后重新查询`);
-      await sleepFn(3000);
+    // 首次以 MR 可合并状态为准。被拒后避免在 CI 期间耗尽 PUT 次数。
+    const active = ACTIVE_CI.has(body.head_pipeline?.status ?? body.pipeline?.status);
+    if (pending || (lastPut !== null && active)) {
+      if (waited >= MERGE_WAIT_MS) return { error: `${detail}，等待合并检查超时` };
+      const delay = Math.min(waited < 12000 ? 3000 : 10000, MERGE_WAIT_MS - waited);
+      log(`MERGE: MR !${mr.iid} 等待合并检查，${delay / 1000}s 后重新查询`);
+      await sleepFn(delay);
+      waited += delay;
       continue;
     }
-    if (status !== "mergeable" && status !== "can_be_merged") return { error: detail };
     if (lastPut !== null) {
       log(`MERGE: MR !${mr.iid} 将重试合并，退避后重新检查 HEAD 和状态`);
       await sleepFn(puts * 3000);
