@@ -1208,3 +1208,47 @@ test("create resume adopts existing MRs without issuing a Mars create", async t 
   await require("./ship-to-test-run").stepCreate({ gitDir: dir }, state);
   assert.deepEqual(state.mrs.map(mr => [mr.iid, mr.expected_sha]), [[730, "bff-head"], [10, "middle-head"]]);
 });
+
+test("requires a remote repair merge for every conflict before retriggering", async () => {
+  const { conflictRepairs } = require("./ship-to-test-run");
+  const state = deployState();
+  const conflict = { repository: "group/project", source_sha: "target", target: "test", temp_branch: "assigned" };
+  const record = { env_branch: "test", merge_conflicts: [conflict] };
+  const inspect = (parents, refs) => conflictRepairs(state, record, async url => {
+    if (url.includes("/branches/assigned")) return { status: 200, body: { commit: { id: "fixed", parent_ids: parents } } };
+    assert.match(url, /commits\/test-tip\/refs/);
+    return { status: 200, body: refs };
+  });
+  assert.deepEqual(await inspect(["target", "test-tip"], [{ name: "test" }]), [{ ...conflict, repair_sha: "fixed" }]);
+  assert.equal(await inspect(["other", "test-tip"], []), null);
+  assert.equal(await inspect(["target", "test-tip"], []), null);
+  record.merge_conflicts.push({ ...conflict, repository: "another" });
+  assert.equal(await inspect(["target", "test-tip"], [{ name: "test" }]), null);
+});
+
+test("resuming a repaired conflict starts one replacement and verifies it even if content is present", async () => {
+  const env = deployEnv();
+  const state = deployState();
+  const target = { env_code: "yktest" };
+  const failed = { id: "old", state: "FAILURE", stages: [{ name: "分支合并", state: "FAILURE" }] };
+  const old = { status: "pipeline_failed", mars_pipeline: failed, trigger_attempts: 1, merge_conflicts: [{}] };
+  const repairs = [{ repair_sha: "fixed" }];
+  let triggers = 0;
+  const snapshots = [failed, failed, { id: "new", state: "SUCCESS", stages: [] }];
+  const deps = deployDeps({
+    repairsFn: async () => repairs, pipelineFn: () => snapshots.shift(),
+    baselineFn: async () => ({ all_present: true, repositories: { project: repository("group/project", "target") } }),
+    triggerFn: () => { triggers++; return { ...acceptedTrigger, pipelineId: "new" }; },
+    pollFn: (rec, options) => pollDeploymentVerification(rec, {
+      ...options, maxTries: 1, sleepFn: async () => {}, checkFn: async () => ({ on: true }),
+    }),
+  });
+  const pending = await triggerAndVerify(env, state, target, "test", old, deps);
+  assert.equal(pending.status, "verifying");
+  const saved = JSON.parse(fs.readFileSync(path.join(env.gitDir, "ship-to-test-state.json"))).deploy_results.yktest;
+  const done = await triggerAndVerify(env, state, target, "test", saved, deps);
+  assert.equal(done.status, "verified");
+  assert.deepEqual(done.conflict_retries, [{ pipeline_id: "old", repairs }]);
+  assert.equal(done.mars_pipeline.id, "new");
+  assert.equal(triggers, 1);
+});

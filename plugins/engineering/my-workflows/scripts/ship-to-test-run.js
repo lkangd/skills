@@ -1293,6 +1293,10 @@ function readMarsConflicts(state, record, stage, query) {
   return { conflicts };
 }
 
+function marsStageFailed(value) {
+  return /^(FAIL(?:ED|URE)?|ERROR|CANCEL(?:L?ED)?|ABORTED|TIMEOUT|发布失败)$/i.test(value);
+}
+
 function observeMarsPipeline(record, snapshot, state, query = yunkeQuery) {
   if (snapshot.error) return { error: `查询 Mars 流水线失败：${snapshot.error}` };
   if (!snapshot.id) return { pending: true };
@@ -1312,9 +1316,8 @@ function observeMarsPipeline(record, snapshot, state, query = yunkeQuery) {
   }
   record.mars_pipeline = snapshot;
   delete record.merge_conflicts;
-  const failed = value => /^(FAIL(?:ED|URE)?|ERROR|CANCEL(?:L?ED)?|ABORTED|TIMEOUT|发布失败)$/i.test(value);
-  const failures = snapshot.stages.filter(stage => failed(stage.state));
-  if (failed(snapshot.state) || failures.length) {
+  const failures = snapshot.stages.filter(stage => marsStageFailed(stage.state));
+  if (marsStageFailed(snapshot.state) || failures.length) {
     let error = `Mars 流水线 ${snapshot.id} ${snapshot.state || ""}，` +
       `${failures.map(stage => `${stage.name} (${stage.state}, stage_id=${stage.stage_id})`).join(", ")} ${snapshot.message || ""}`.trim();
     const mergeStages = failures.filter(stage => stage.name === "分支合并");
@@ -1327,7 +1330,7 @@ function observeMarsPipeline(record, snapshot, state, query = yunkeQuery) {
         error += `${result.error}，请在 Mars 核实临时分支，停止 Git 写操作。`;
       } else {
         record.merge_conflicts = result.conflicts;
-        error += `仅在 Mars 分配的临时分支合入 origin/test：${JSON.stringify(result.conflicts)}。推送后在 Mars 继续原流水线。`;
+        error += `仅在 Mars 分配的临时分支合入 origin/test：${JSON.stringify(result.conflicts)}。推送修复后从原工作目录运行 RESUME，脚本将重新发起 Mars 接测。`;
       }
     }
     return { failed: true, error };
@@ -1492,8 +1495,10 @@ function deploymentActionFor(record) {
   // 已证实上一次接测发的是合并前的旧快照：重触发是唯一出路，不能只继续验证。
   // triggering 表示重触发还没确认被受理（进程死在触发中途）。此时重取的基线已经把那次
   // 旧快照合并排除在检测之外，只验证就永远等不到目标提交，所以旧快照的证明必须压过它。
+  const lastConflict = record.conflict_retries?.at(-1);
+  const replacingConflict = lastConflict && lastConflict.pipeline_id === record.previous_pipeline_id;
   if (record.status === "stale_deploy" ||
-    (record.status === "triggering" && (record.stale_deploys || []).length)) return "trigger";
+    (record.status === "triggering" && !replacingConflict && (record.stale_deploys || []).length)) return "trigger";
   if (["triggering", "verifying", "pipeline_failed", "unverifiable"].includes(record.status)) return "verify";
   // 平台已明确「不支持该环境接测」时重试永远不会成功，只能由用户决定跳过。
   if (record.unsupported) return "blocked";
@@ -1521,13 +1526,48 @@ async function resumeVerification(env, state, target, envBranch, record, deps) {
   return record;
 }
 
+// 从 Mars 已核实的冲突记录读取临时分支。修复流程推送的 merge commit
+// 以本轮源 SHA 为第一父提交，以 test 上的提交为第二父提交。
+async function conflictRepairs(state, record, fetchFn = glFetch) {
+  const repairs = [];
+  for (const conflict of record.merge_conflicts) {
+    const mr = state.mrs.find(item => item.gl_project_path === conflict.repository && item.target_sha === conflict.source_sha);
+    if (!mr || conflict.target !== "test" || record.env_branch !== "test") return null;
+    const project = projBaseOf(mr);
+    const branch = await fetchFn(`${project}/repository/branches/${encodeURIComponent(conflict.temp_branch)}`);
+    if (branch.status === 404) return null;
+    if (branch.status !== 200) throw new Error(`无法核实临时分支 ${conflict.temp_branch}：HTTP ${branch.status}`);
+    const commit = branch.body?.commit;
+    if (!commit?.id || commit.parent_ids?.length !== 2 || commit.parent_ids[0] !== conflict.source_sha) return null;
+    const test = await shaOnBranch(project, commit.parent_ids[1], conflict.target, fetchFn);
+    if (test.error) throw new Error(test.error);
+    if (!test.on) return null;
+    repairs.push({ ...conflict, repair_sha: commit.id });
+  }
+  return repairs;
+}
+
 // 触发一次接测：等待（首次是 Mars 静默期，重触发是退避）→ 取基线 → 调用接测命令。
 // 返回的 record 已经落盘，status 说明还要不要继续验证。
-async function triggerOnce(env, state, target, envBranch, record, deps) {
+async function triggerOnce(env, state, target, envBranch, record, deps, repairs) {
   const attempts = (record && record.trigger_attempts) || 0;
   const staleDeploys = (record && record.stale_deploys) || [];
 
-  if (attempts > 0) {
+  let previous;
+  const retries = [...(record?.conflict_retries || [])];
+  if (repairs) {
+    previous = deps.pipelineFn(state, target);
+    if (previous.error || previous.id !== record.mars_pipeline.id) {
+      record.reason = previous.error || `Mars 当前流水线 ${previous.id} 已与冲突流水线 ${record.mars_pipeline.id} 不同，请核实当前接测`;
+      saveState(env, state);
+      return record;
+    }
+    if (!previous.stages.some(stage => stage.name === "分支合并" && marsStageFailed(stage.state))) {
+      return resumeVerification(env, state, target, envBranch, record, deps);
+    }
+    retries.push({ pipeline_id: previous.id, repairs });
+    console.log(`DEPLOY: ${target.env_code} 冲突修复已推送，重新发起 Mars 接测（原流水线 ${previous.id}）`);
+  } else if (attempts > 0) {
     console.log(`\n===== 重新触发 ${target.env_code}（${target.env_name}）第 ${attempts + 1} 次：上一次接测发的是合并前的旧提交 =====`);
     console.log(`先等待 ${Math.round(RETRIGGER_BACKOFF_MS / 1000)} 秒，让 Mars 侧的 f 分支快照追上本轮合并`);
     await deps.sleepFn(RETRIGGER_BACKOFF_MS);
@@ -1540,11 +1580,13 @@ async function triggerOnce(env, state, target, envBranch, record, deps) {
   if (baseline.error) {
     stop("ERROR", "deploy", `记录 ${target.env_code} 部署前基线失败: ${baseline.error}`, "deploy");
   }
+  const alreadyPresent = baseline.all_present && !repairs;
   record = newDeployRecord(target, envBranch, {
-    status: baseline.all_present ? "verified" : "triggering",
-    trigger_status: baseline.all_present ? "not_needed" : "pending",
-    verification_status: baseline.all_present ? "verified" : "pending",
-    verification_mode: baseline.all_present ? "already_present" : null,
+    conflict_retries: retries,
+    status: alreadyPresent ? "verified" : "triggering",
+    trigger_status: alreadyPresent ? "not_needed" : "pending",
+    verification_status: alreadyPresent ? "verified" : "pending",
+    verification_mode: alreadyPresent ? "already_present" : null,
     target_fingerprint: deploymentTargetFingerprint(state, envBranch),
     repositories: baseline.repositories,
     trigger_attempts: attempts,
@@ -1553,7 +1595,7 @@ async function triggerOnce(env, state, target, envBranch, record, deps) {
   });
   state.deploy_results[target.env_code] = record;
 
-  if (baseline.all_present) {
+  if (alreadyPresent) {
     record.verified_at = deps.nowFn();
     for (const repo of Object.values(record.repositories)) repo.verified_at = record.verified_at;
     saveState(env, state);
@@ -1561,7 +1603,7 @@ async function triggerOnce(env, state, target, envBranch, record, deps) {
     return record;
   }
 
-  const previous = deps.pipelineFn(state, target);
+  previous = previous || deps.pipelineFn(state, target);
   if (previous.error && envBranch) {
     record.status = "failed";
     record.reason = `接测尚未触发，读取 Mars 流水线基线失败：${previous.error}`;
@@ -1591,9 +1633,7 @@ async function triggerOnce(env, state, target, envBranch, record, deps) {
   return record;
 }
 
-// 单个环境的「触发 + 内容验证」。只有一种情况允许再次调用接测命令：已经证实上一次接测
-// 把合并前的旧快照发到了环境分支（stale_deploy）——此时继续等待永远等不到目标提交，
-// 重触发是唯一出路。其余情况（只是还没等到）仍然一次都不重复触发。
+// 每个环境独立触发和验证，已确认的旧快照或新推送的冲突修复需要重新接测。
 async function triggerAndVerify(env, state, target, envBranch, record, overrides = {}) {
   const deps = {
     sleepFn: sleep,
@@ -1601,15 +1641,25 @@ async function triggerAndVerify(env, state, target, envBranch, record, overrides
     triggerFn: triggerDeploy,
     baselineFn: (currentState, branch) => captureDeploymentBaseline(currentState, branch),
     pipelineFn: readMarsPipeline,
+    repairsFn: conflictRepairs,
     queryFn: yunkeQuery,
     pollFn: pollDeploymentVerification,
     ...overrides,
   };
 
   for (;;) {
-    record = deploymentActionFor(record) === "verify"
+    let repairs;
+    if (record?.status === "pipeline_failed" && record.mars_pipeline?.id && record.merge_conflicts?.length) {
+      repairs = await deps.repairsFn(state, record);
+      const prior = record.conflict_retries?.at(-1)?.repairs;
+      if (repairs && prior?.length === repairs.length &&
+          repairs.every(r => prior.some(p => p.temp_branch === r.temp_branch && p.repository === r.repository && p.repair_sha === r.repair_sha))) {
+        repairs = null;
+      }
+    }
+    record = !repairs && deploymentActionFor(record) === "verify"
       ? await resumeVerification(env, state, target, envBranch, record, deps)
-      : await triggerOnce(env, state, target, envBranch, record, deps);
+      : await triggerOnce(env, state, target, envBranch, record, deps, repairs);
     // 触发被拒绝 / 基线里目标已经在了：都不需要再验证。
     if (record.status !== "verifying") return record;
 
@@ -1729,7 +1779,7 @@ async function stepDeploy(env, state) {
         ? `${staleEnvs.map((record) => record.env_code).join(", ")} 属于「接测跑了但发的是合并前的旧代码」，已自动重触发到上限；` +
           `续跑会再重新触发（重触发是这种情况唯一的出路），若仍然如此需要人工在 Mars 上排查分支快照。\n`
         : "") +
-      `其余环境续跑时只会继续验证同一次触发，不会再次调用接测命令。`,
+      `已推送冲突修复的环境续跑时会重新接测，其余进行中的环境继续验证原流水线。`,
       "deploy", skipHint);
   }
 
@@ -1905,6 +1955,7 @@ module.exports = {
   shouldCarryOverTrigger,
   stateMatchesRun,
   targetShaCandidates,
+  conflictRepairs,
   triggerAndVerify,
   waitForMarsToSeeMerge,
 };
