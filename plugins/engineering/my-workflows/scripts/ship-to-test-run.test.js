@@ -1163,3 +1163,48 @@ test("waits after a refused direct merge during CI and checks the head again", a
     assert.equal(run.mr.state, "merged");
   }
 });
+
+test("closes a zero-file MR and excludes it from deployment even with a null file count", async () => {
+  const head = emptyMr().expected_sha;
+  const empty = mergeReply("commits_status", { changes_count: null, diff_refs: { base_sha: head, head_sha: head } });
+  const run = await runMerge([empty, empty]);
+  assert.equal(run.mr.state, "closed");
+  assert.equal(run.mr.no_file_changes, true);
+  assert.deepEqual(run.mr.already_on_target, undefined);
+  assert.deepEqual(await require("./ship-to-test-run").stepDeploy({}, { mrs: [run.mr] }), []);
+  const other = { ...emptyMr(), target_sha: "to-verify", gl_project_path: "group/bff" };
+  const result = await captureDeploymentBaseline({ mrs: [run.mr, other] }, "test", async repo => {
+    assert.equal(repo.target_sha, "to-verify");
+    return { on: false };
+  });
+  assert.equal(Object.keys(result.repositories).length, 1);
+});
+
+test("uses only the empty diff version for this exact head and base", async () => {
+  const head = emptyMr().expected_sha;
+  const info = mergeReply("commits_status", { diff_refs: { head_sha: head, base_sha: "base", start_sha: "target" } });
+  const version = { status: 200, body: [{ state: "empty", head_commit_sha: head, base_commit_sha: "base", start_commit_sha: "target" }] };
+  assert.equal((await runMerge([info, version, info, version])).mr.state, "closed");
+  const stale = { status: 200, body: [{ ...version.body[0], head_commit_sha: "old" }] };
+  assert.ok((await runMerge([info, version, info, stale])).result.error);
+});
+
+test("create resume adopts existing MRs without issuing a Mars create", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mr-resume-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repos = ["group/bff", "group/middletest"].map(path => ({
+    gl_project_path: path, gl_host: "https://git.example", repository: "https://git.example/" + path,
+  }));
+  const state = { repositories: repos, primary_repo: "group/bff", head_sha: "bff-head",
+    dev_branch: "dev-f-topic", f_branch: "f-topic", audit_user: "reviewer" };
+  t.mock.method(global, "fetch", async url => {
+    const secondary = url.includes("middletest");
+    const sha = secondary ? "middle-head" : "bff-head";
+    if (url.includes("/repository/branches/")) return Response.json({ commit: { id: sha } });
+    const q = new URL(url).searchParams;
+    assert.deepEqual([q.get("state"), q.get("source_branch"), q.get("target_branch")], ["opened", "dev-f-topic", "f-topic"]);
+    return Response.json([{ iid: secondary ? 10 : 730, sha, state: "opened", source_project_id: 2, target_project_id: 2 }]);
+  });
+  await require("./ship-to-test-run").stepCreate({ gitDir: dir }, state);
+  assert.deepEqual(state.mrs.map(mr => [mr.iid, mr.expected_sha]), [[730, "bff-head"], [10, "middle-head"]]);
+});

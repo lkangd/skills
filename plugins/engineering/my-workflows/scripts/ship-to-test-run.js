@@ -536,7 +536,7 @@ async function findMr(repo, state, expectedSha, wantStates = "opened") {
     `${projBaseOf(repo)}/merge_requests?source_branch=${encodeURIComponent(state.dev_branch)}&target_branch=${encodeURIComponent(state.f_branch)}&state=${wantStates}&order_by=created_at&sort=desc&per_page=${GL_PAGE_SIZE}&page=${page}`;
   const result = await fetchPagedUntil(
     buildUrl,
-    (pageMrs) => filterMrsForExpectedSha(pageMrs, expectedSha)[0],
+    (pageMrs) => filterMrsForExpectedSha(pageMrs, expectedSha).find(mr => mr.source_project_id === mr.target_project_id),
     glFetch,
     "GitLab 查询 MR ",
   );
@@ -647,11 +647,28 @@ async function stepCreate(env, state) {
   }
 
   const args = ["mars-branch-create-merge-request", "--app_branch_id", String(state.app_branch_id)];
-  for (const r of reposToCreate) args.push("--repositories", r.repository);
+  const expectedByRepo = new Map();
+  state.create_heads = state.create_heads || {};
+  for (const repo of reposToCreate) {
+    const path = repo.gl_project_path;
+    const expected = await expectedShaOf(repo, state);
+    if (expected.error) stop("ERROR", "create", expected.error, "create");
+    if (state.create_heads[path] && state.create_heads[path] !== expected.sha) {
+      stop("ERROR", "create", `${path} 的源分支已变化，无法复用本轮检查点`, "create");
+    }
+    expectedByRepo.set(path, expected);
+    if (expected.missing) continue;
+    state.create_heads[path] = expected.sha;
+    const found = await findMr(repo, state, expected.sha);
+    if (found.error) stop("ERROR", "create", found.error, "create");
+    if (!found.mrs.length) args.push("--repositories", repo.repository);
+    else console.log(`NOTE: 复用 ${path} 已打开的 MR !${found.mrs[0].iid}`);
+  }
+  saveState(env, state);
+  const needsCreate = args.includes("--repositories");
   args.push("--audit_user", state.audit_user);
-
-  const out = yunkeAction(args);
-  console.log(`create-merge-request 原始输出:\n${out.text.trim()}`);
+  const out = needsCreate ? yunkeAction(args) : { ok: true, text: "" };
+  if (needsCreate) console.log(`create-merge-request 原始输出:\n${out.text.trim()}`);
 
   const classified = classifyReviewerMissingRepos(parseCreateRepoResults(out.text).failed, {
     primaryUrl: primaryRepoUrl(state),
@@ -675,8 +692,7 @@ async function stepCreate(env, state) {
   for (const repo of state.repositories) {
     if (skippedUrls.has(repoUrlKey(repo.repository))) continue;
     const projBase = projBaseOf(repo);
-    const expected = await expectedShaOf(repo, state);
-    if (expected.error) stop("ERROR", "create", expected.error, "create");
+    const expected = expectedByRepo.get(repo.gl_project_path);
     if (expected.missing) {
       console.log(`NOTE: ${repo.gl_project_path} 上不存在分支 ${state.dev_branch}，该仓库本轮没有要合并的内容，跳过`);
       continue;
@@ -770,12 +786,33 @@ function applyMergedMrInfo(mr, body, { keepState = false } = {}) {
 // 「本轮内容已经在 f 分支上」的两种形态：正常合并完成，或者本轮的 MR 里其实没有可合并的
 // 内容、已被关闭。两者都可以往下走 deploy，其它状态都不行。
 function isSettledMr(mr) {
-  return mr.state === "merged" || mr.already_on_target === true;
+  return mr.state === "merged" || mr.already_on_target === true || mr.no_file_changes === true;
 }
 
-// 上一轮已经把同样的提交合进 f 时，这一轮建出来的 MR 里没有任何可合并的内容，GitLab 会拒绝
-// 合并（detailed_merge_status: commits_status）。这种空 MR 关掉继续走即可——但前提是先证明
-// 「本轮提交确实已经在目标分支上」。证明不了就不是空 MR，而是真的合不了，必须报错停下。
+function hasEmptyDiff(body, head) {
+  const refs = body?.diff_refs;
+  return !!head && refs?.head_sha === head && !!refs.base_sha &&
+    (refs.base_sha === head || body.changes_count === "0" || body.changes_count === 0);
+}
+
+// Some GitLab versions return null for changes_count on completed empty diffs.
+async function readMergeRequest(base, fetchFn) {
+  const info = await fetchFn(base);
+  const body = info.body;
+  const refs = body?.diff_refs;
+  if (info.status !== 200 || !refs?.base_sha || !refs.start_sha || refs.head_sha !== mrHeadSha(body) ||
+      refs.base_sha === refs.head_sha || (body.changes_count != null && body.changes_count !== "") ||
+      body.state === "merged") return info;
+  const versions = await fetchFn(`${base}/versions?per_page=1`);
+  if (versions.status !== 200) return { status: versions.status, body: versions.body };
+  const current = versions.body?.[0];
+  if (current?.state === "empty" && current.head_commit_sha === refs.head_sha &&
+      current.base_commit_sha === refs.base_sha && current.start_commit_sha === refs.start_sha) {
+    return { ...info, body: { ...body, changes_count: "0" } };
+  }
+  return info;
+}
+
 async function closeMrWithNothingToMerge(state, mr, latestBody, fetchFn = glFetch) {
   const projBase = projBaseOf(mr);
 
@@ -787,21 +824,21 @@ async function closeMrWithNothingToMerge(state, mr, latestBody, fetchFn = glFetc
     return { empty: false, head_moved: head || null };
   }
 
-  const landed = await shaOnBranch(projBase, mr.expected_sha, state.f_branch, fetchFn);
+  const emptyDiff = hasEmptyDiff(latestBody, head);
+  const landed = emptyDiff ? { on: false } : await shaOnBranch(projBase, head, state.f_branch, fetchFn);
   if (landed.error) return { error: landed.error };
-  if (!landed.on) return { empty: false };
+  if (!landed.on && !emptyDiff) return { empty: false };
 
   const base = `${projBase}/merge_requests/${mr.iid}`;
-  const latest = await fetchFn(base);
+  const latest = await readMergeRequest(base, fetchFn);
   if (latest.status !== 200 || latest.body?.state !== "opened" || mrHeadSha(latest.body) !== head) {
     return { error: `关闭前复核 MR !${mr.iid} 失败 HTTP ${latest.status} ${mergeSnapshot(latest.body)}` };
   }
 
-  // 本轮提交已经在目标分支上 ⇒ 源分支到它为止的内容全部都在，MR 确实是空的。
-  // target_sha 仍然留给 deploy 前的落地确认去解析，保证「要接测的提交」只有那一个出处。
-  mr.already_on_target = true;
-  mr.closed_reason = `本轮提交 ${String(mr.expected_sha).slice(0, 10)} 已经在 ${state.f_branch} 上（上一轮已合并），该 MR 没有可合并的内容`;
-
+  if (!landed.on && !hasEmptyDiff(latest.body, head)) return { error: "关闭前无法确认 MR 仍无文件变更" };
+  mr.closed_reason = landed.on
+    ? `本轮提交 ${head.slice(0, 10)} 已经在 ${state.f_branch} 上，该 MR 没有可合并的内容`
+    : "GitLab 已确认本轮 MR 无文件变更，跳过此仓库的接测验证";
   const res = await fetchFn(`${base}?state_event=close`, "PUT");
   if (res.status === 200 && res.body && res.body.state === "closed") {
     mr.state = "closed";
@@ -810,6 +847,9 @@ async function closeMrWithNothingToMerge(state, mr, latestBody, fetchFn = glFetc
     // 关不掉不影响「代码已经在 f 上」这个事实，流程继续，但必须如实上报。
     mr.close_error = `关闭 MR !${mr.iid} 失败 HTTP ${res.status}: ${JSON.stringify(res.body).slice(0, 300)}`;
   }
+  if (landed.on) mr.already_on_target = true;
+  else if (mr.close_error) return { error: mr.close_error };
+  else mr.no_file_changes = true;
   return { empty: true, closed: !mr.close_error };
 }
 
@@ -851,7 +891,7 @@ async function mergeExpectedMr(state, mr, fetchFn = glFetch, sleepFn = sleep, lo
   let waited = 0;
   let lastPut = null;
   while (true) {
-    const info = await fetchFn(base);
+    const info = await readMergeRequest(base, fetchFn);
     const body = info.body;
     const snapshot = mergeSnapshot(body);
     const detail = `MR !${mr.iid} GET HTTP ${info.status} ${snapshot}` +
@@ -862,10 +902,17 @@ async function mergeExpectedMr(state, mr, fetchFn = glFetch, sleepFn = sleep, lo
       return { error: `${detail}，无法确认本轮 HEAD ${mr.expected_sha || "(缺失)"}` };
     }
     if (body.state === "merged") return applyMergedMrInfo(mr, body);
+    if (body.state === "closed" && hasEmptyDiff(body, mr.expected_sha)) {
+      mr.state = "closed";
+      mr.no_file_changes = true;
+      mr.close_error = null;
+      mr.closed_reason = "已确认本轮 MR 已关闭且无文件变更";
+      return { empty: true, closed: true };
+    }
     if (body.state !== "opened") return { error: detail };
 
     const status = body.detailed_merge_status || body.merge_status;
-    if (status === "commits_status") {
+    if (status === "commits_status" || hasEmptyDiff(body, mr.expected_sha)) {
       const empty = await closeMrWithNothingToMerge(state, mr, body, fetchFn);
       if (empty.empty) return empty;
       return { error: `${detail}，${empty.error || "本轮提交尚未落地"}` };
@@ -924,7 +971,7 @@ async function stepMerge(env, state) {
       recordClosedMr(state, mr);
       console.log(`NOTE: ${mr.web_url} 无可合并内容（${mr.closed_reason}）` +
         (mr.close_error ? `，关闭失败：${mr.close_error}；` : "，已关闭该 MR；") +
-        `本轮内容已在 ${state.f_branch} 上，继续后续流程`);
+        `继续后续流程`);
     }
     saveState(env, state);
   }
@@ -1005,11 +1052,15 @@ async function refreshMergedMr(mr) {
   return applyMergedMrInfo(mr, info.body, { keepState: true });
 }
 
+function deploymentMrs(state) {
+  return state.mrs.filter(mr => !mr.no_file_changes);
+}
+
 async function prepareDeploymentTargets(env, state) {
   if (!Array.isArray(state.mrs) || !state.mrs.length) {
     stop("ERROR", "deploy", "状态文件中没有本轮 MR 记录，不能验证要进入测试分支的目标提交", "create");
   }
-  for (const mr of state.mrs) {
+  for (const mr of deploymentMrs(state)) {
     if (!isSettledMr(mr)) {
       stop("ERROR", "deploy", `${mr.web_url} 仍未合并（state: ${mr.state}），不能部署，请先完成 merge 步骤`, "merge");
     }
@@ -1146,7 +1197,7 @@ function buildTargetFingerprint(rows) {
 }
 
 function deploymentTargetFingerprint(state, envBranch) {
-  return buildTargetFingerprint(state.mrs.map((mr) => ({
+  return buildTargetFingerprint(deploymentMrs(state).map((mr) => ({
     proj_base: projBaseOf(mr),
     env_branch: envBranch,
     target_sha: mr.target_sha,
@@ -1159,7 +1210,7 @@ function recordTargetFingerprint(record) {
 
 async function captureDeploymentBaseline(state, envBranch, checkFn = checkRepositoryDeployment) {
   const repositories = {};
-  for (const mr of state.mrs) {
+  for (const mr of deploymentMrs(state)) {
     const repository = {
       repository_id: `${mr.gl_host}::${mr.gl_project_path}`,
       gl_host: mr.gl_host,
@@ -1377,7 +1428,7 @@ function staleDeployDetail(record) {
 // 按合并时刻补足静默期（续跑时通常已经过去，等于不等），把无效接测挡在发生之前。
 async function waitForMarsToSeeMerge(state, sleepFn = sleep, nowFn = Date.now) {
   // 本轮没有新合并（MR 都是上一轮就合过的空 MR）时，Mars 早就看见了，不需要静默期。
-  const freshlyMerged = (state.mrs || []).filter((mr) => !mr.already_on_target);
+  const freshlyMerged = (state.mrs || []).filter((mr) => !mr.already_on_target && !mr.no_file_changes);
   if (!freshlyMerged.length) return 0;
   const mergedAt = freshlyMerged
     .map((mr) => Date.parse(mr.merged_at || mr.landed_confirmed_at || ""))
@@ -1608,6 +1659,10 @@ function shouldCarryOverTrigger(record, nowFn = Date.now) {
 }
 
 async function stepDeploy(env, state) {
+  if (state.mrs?.length && !deploymentMrs(state).length) {
+    console.log("NOTE: 全部 MR 均无文件变更，本轮无需部署");
+    return [];
+  }
   await prepareDeploymentTargets(env, state);
 
   const results = [];
@@ -1718,6 +1773,7 @@ function resolveStartStep(env, state, head, runOpts = opts) {
 }
 
 async function runWorkflow() {
+  if (typeof fetch !== "function") stop("ERROR", "env", "当前 Node 缺少 fetch，请用支持 fetch 的 Node 18+ 重新执行原命令以恢复当前检查点");
   const env = envCheck();
   let state = loadState(env);
   if (state) normalizeRunState(state, state.skipped_envs || [], opts, env);
@@ -1769,7 +1825,7 @@ async function runWorkflow() {
   console.log(JSON.stringify({
     branch: `${state.dev_branch} → ${state.f_branch}`,
     head_sha: state.run_head_sha,
-    merged_mrs: state.mrs.map((mr) => ({
+    merged_mrs: deploymentMrs(state).filter(mr => mr.state === "merged").map((mr) => ({
       url: mr.web_url,
       state: mr.state,
       target_sha: mr.target_sha,
@@ -1782,7 +1838,7 @@ async function runWorkflow() {
     closed_mrs: state.closed_mrs,
   }, null, 2));
   if ((state.closed_mrs || []).length) {
-    console.log(`NOTE: 本轮有 MR 因为没有可合并的内容（上一轮已合并过）被关闭: ${state.closed_mrs.map((mr) =>
+    console.log(`NOTE: 本轮有 MR 因为没有可合并的内容需关闭: ${state.closed_mrs.map((mr) =>
       `${mr.gl_project_path} !${mr.iid}（${mr.reason}${mr.close_error ? `；关闭失败: ${mr.close_error}` : "，已关闭"}）`).join("；")}，报告时需如实说明`);
   }
   if (state.skipped_envs.length) {
@@ -1821,6 +1877,8 @@ if (require.main === module) {
 module.exports = {
   readMarsPipeline,
   observeMarsPipeline,
+  stepCreate,
+  stepDeploy,
   mergeExpectedMr,
   applyMergedMrInfo,
   buildTargetFingerprint,
